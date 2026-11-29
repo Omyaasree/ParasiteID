@@ -46,14 +46,22 @@ final class ScanViewModel: ObservableObject {
     static let idleMessage = "Take or choose a close-up photo to begin."
     private static let workingMessage = "Analysing this photo on your device…"
     private static let genericFailure = "We couldn't process that photo. Please try another one."
+    static let outOfCreditsMessage = "You're out of scans. Get more to keep going."
 
     private static let log = Logger(subsystem: "ParasiteID", category: "scan")
 
+    /// Raised when a scan was refused for want of credits. `ContentView` watches this to
+    /// present the paywall, and clears it when the sheet closes.
+    @Published var needsCredits = false
+
     private let detector: any ImageDetector
+    /// Nil in previews and in tests that are not about billing — then scanning is never gated.
+    private let credits: CreditStore?
     private var scanTask: Task<Void, Never>?
 
-    init(detector: (any ImageDetector)? = nil) {
+    init(detector: (any ImageDetector)? = nil, credits: CreditStore? = nil) {
         self.detector = detector ?? CoreMLImageDetector()
+        self.credits = credits
     }
 
     deinit { scanTask?.cancel() }
@@ -77,6 +85,15 @@ final class ScanViewModel: ObservableObject {
     /// previous result on screen — and the capture buttons enabled — for one turn after the
     /// tap.
     private func beginScan(loading load: @escaping @Sendable () async throws -> Data?) {
+        // Checked before any work starts, so an out-of-credits tap costs nothing and the
+        // user is not left watching a spinner. The UI disables the buttons too; this is the
+        // backstop, not the only gate.
+        if let credits, !credits.canScan {
+            needsCredits = true
+            message = Self.outOfCreditsMessage
+            return
+        }
+
         scanTask?.cancel()
 
         isScanning = true
@@ -103,6 +120,10 @@ final class ScanViewModel: ObservableObject {
 
             let detection = try await detector.detect(imageData: imageData)
             try Task.checkCancellation()
+
+            // Spent only once a result exists. A photo that failed to decode, or a scan the
+            // user replaced with a newer one, is free.
+            credits?.consume()
 
             result = detection
             message = detection.label

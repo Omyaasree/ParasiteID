@@ -3,9 +3,22 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
-    @StateObject private var viewModel = ScanViewModel()
+    // One `CreditStore` instance, shared by the view model (which spends credits) and the
+    // payment service (which adds them). Two instances would mean two balances.
+    @StateObject private var credits: CreditStore
+    @StateObject private var payments: PaymentService
+    @StateObject private var viewModel: ScanViewModel
+
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var showingCamera = false
+    @State private var showingPaywall = false
+
+    init() {
+        let store = CreditStore()
+        _credits = StateObject(wrappedValue: store)
+        _payments = StateObject(wrappedValue: PaymentService(credits: store))
+        _viewModel = StateObject(wrappedValue: ScanViewModel(credits: store))
+    }
 
     var body: some View {
         NavigationStack {
@@ -44,7 +57,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.teal)
-                .disabled(viewModel.isScanning)
+                .disabled(viewModel.isScanning || !credits.canScan)
 
                 PhotosPicker(selection: $selectedPhoto, matching: .images) {
                     Label("Choose a close-up photo", systemImage: "photo")
@@ -52,7 +65,18 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.teal)
-                .disabled(viewModel.isScanning)
+                .disabled(viewModel.isScanning || !credits.canScan)
+
+                if !credits.canScan {
+                    Button {
+                        showingPaywall = true
+                    } label: {
+                        Label("Get scans", systemImage: "ticket")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                }
 
                 if viewModel.isScanning {
                     ProgressView("Preparing photo…")
@@ -67,6 +91,28 @@ struct ContentView: View {
             .padding()
             .navigationTitle("ParasiteID")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showingPaywall = true
+                    } label: {
+                        Label("\(credits.balance)", systemImage: "ticket")
+                            .labelStyle(.titleAndIcon)
+                            .font(.callout.weight(.semibold))
+                    }
+                    .tint(.teal)
+                    .accessibilityLabel("\(credits.balance) scans remaining. Tap to buy more.")
+                }
+            }
+            .sheet(isPresented: $showingPaywall) {
+                PaywallView(payments: payments, credits: credits)
+            }
+            .onChange(of: viewModel.needsCredits) { _, needed in
+                if needed {
+                    showingPaywall = true
+                    viewModel.needsCredits = false
+                }
+            }
             .fullScreenCover(isPresented: $showingCamera) {
                 CameraView { data in
                     viewModel.scan(imageData: data)

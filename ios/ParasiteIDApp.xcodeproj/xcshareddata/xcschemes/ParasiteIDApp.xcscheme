@@ -46,6 +46,9 @@
             ReferencedContainer = "container:ParasiteIDApp.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <StoreKitConfigurationFileReference
+         identifier = "../ParasiteID.storekit">
+      </StoreKitConfigurationFileReference>
    </LaunchAction>
    <ArchiveAction buildConfiguration = "Release" revealArchiveInOrganizer = "YES">
    </ArchiveAction>
