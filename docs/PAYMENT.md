@@ -91,6 +91,21 @@ the new-phone problem — but that means user accounts, a backend, and a privacy
 server-side data, none of which is in scope here. For a screening aid at a dollar a go, local
 storage is proportionate. Say so plainly rather than implying the balance is secure.
 
+### When the ledger cannot be written
+
+`CreditStore.persistenceFailed` is raised when a write does not land. The balance is still
+correct in memory, so the user can keep scanning this session, but it will not survive a
+relaunch — and the paywall says so rather than letting them pay and quietly lose the credits.
+
+This is not hypothetical. It was found by CI: unsigned builds (`CODE_SIGNING_ALLOWED=NO`) have
+no `application-identifier` entitlement, so **every** Keychain call returns `-34018`
+(`errSecMissingEntitlement`). The first version logged that and reported success anyway.
+
+Because of this, the balance rules are tested against `InMemoryLedgerStorage` rather than the
+Keychain — on CI a Keychain-backed test only asserts whether the build happened to be signed.
+One test, `testKeychainRoundTripsWhenEntitlementsAllowIt`, exercises the real Keychain and
+skips when it cannot run, so a broken query is still caught on a developer machine.
+
 ### Consumables cannot be restored
 
 Apple does not restore consumable purchases. There is deliberately **no "Restore Purchases"

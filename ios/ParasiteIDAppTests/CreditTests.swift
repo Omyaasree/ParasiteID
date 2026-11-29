@@ -4,23 +4,26 @@ import XCTest
 /// Credits are the only thing in this app a user pays for, so the rules around spending them
 /// are locked down here: never twice for one purchase, never for a scan that failed, never
 /// below zero, and never forgotten between launches.
+///
+/// These run against `InMemoryLedgerStorage`, not the Keychain. CI builds unsigned
+/// (`CODE_SIGNING_ALLOWED=NO`), so every Keychain call there returns -34018
+/// (`errSecMissingEntitlement`) and a Keychain-backed test would only ever be asserting
+/// whether the build happened to be signed. The real Keychain is covered separately by
+/// `testKeychainRoundTripsWhenEntitlementsAllowIt`, which skips when it cannot run.
 @MainActor
 final class CreditTests: XCTestCase {
 
-    /// A Keychain service name unique to each test, so tests cannot see each other's balance
-    /// and cannot collide with the real app's.
-    private var service = ""
+    private var storage: InMemoryLedgerStorage!
     private var store: CreditStore!
 
     override func setUp() async throws {
-        service = "test.credits.\(UUID().uuidString)"
-        store = CreditStore(service: service)
-        store.reset()
+        storage = InMemoryLedgerStorage()
+        store = CreditStore(storage: storage)
     }
 
     override func tearDown() async throws {
-        store.reset()
         store = nil
+        storage = nil
     }
 
     // MARK: - Balance arithmetic
@@ -68,23 +71,66 @@ final class CreditTests: XCTestCase {
 
     // MARK: - Persistence
 
-    /// The whole point of the Keychain: a balance outlives the object that wrote it, and the
-    /// app launch that created it.
+    /// A balance outlives the object that wrote it, and the app launch that created it.
     func testBalanceSurvivesANewStoreInstance() {
         store.grant(3, transactionID: "tx-1")
         store.consume()
 
-        let reopened = CreditStore(service: service)
+        let reopened = CreditStore(storage: storage)
         XCTAssertEqual(reopened.balance, 2)
     }
 
     func testTransactionHistorySurvivesTooSoReplaysStillFail() {
         store.grant(3, transactionID: "tx-1")
 
-        let reopened = CreditStore(service: service)
+        let reopened = CreditStore(storage: storage)
         XCTAssertFalse(reopened.grant(3, transactionID: "tx-1"),
                        "a replay must still be refused after a relaunch")
         XCTAssertEqual(reopened.balance, 3)
+    }
+
+    // MARK: - When the ledger cannot be written
+
+    /// The bug this guards against: CI builds unsigned, every Keychain write failed with
+    /// -34018, and `grant` still reported success. A user could pay, scan, relaunch, and find
+    /// the credits gone with nothing having been reported.
+    func testAFailedWriteIsReportedRatherThanSwallowed() {
+        let store = CreditStore(storage: FailingLedgerStorage())
+        XCTAssertFalse(store.persistenceFailed, "nothing written yet")
+
+        XCTAssertTrue(store.grant(3, transactionID: "tx-1"),
+                      "the user paid, so the credits are still granted for this session")
+        XCTAssertEqual(store.balance, 3)
+        XCTAssertTrue(store.persistenceFailed, "but the failure has to be visible")
+    }
+
+    func testAGoodWriteLeavesNoFailureFlag() {
+        store.grant(3, transactionID: "tx-1")
+        XCTAssertFalse(store.persistenceFailed)
+    }
+
+    /// Exercises the real Keychain where the build allows it. Skipped on CI, which builds
+    /// unsigned — the point is to catch a broken query on a developer machine, not to assert
+    /// what the runner's entitlements happen to be.
+    func testKeychainRoundTripsWhenEntitlementsAllowIt() throws {
+        let service = "test.credits.\(UUID().uuidString)"
+        let keychain = KeychainLedgerStorage(service: service)
+        defer { keychain.clear() }
+
+        let probe = Data("probe".utf8)
+        try XCTSkipUnless(keychain.write(probe),
+                          "Keychain unavailable in this build (expected on unsigned CI)")
+
+        XCTAssertEqual(keychain.read(), probe)
+
+        let store = CreditStore(storage: KeychainLedgerStorage(service: service))
+        store.reset()
+        store.grant(3, transactionID: "tx-1")
+        XCTAssertFalse(store.persistenceFailed)
+
+        let reopened = CreditStore(storage: KeychainLedgerStorage(service: service))
+        XCTAssertEqual(reopened.balance, 3, "the balance should come back from the Keychain")
+        reopened.reset()
     }
 
     // MARK: - Spending is tied to a real result
@@ -148,4 +194,11 @@ private struct FailingDetector: ImageDetector {
     func detect(imageData: Data) async throws -> DetectionResult {
         throw DetectorError.unreadableImage
     }
+}
+
+/// Accepts nothing, to stand in for a Keychain that refuses writes.
+private final class FailingLedgerStorage: LedgerStorage {
+    func read() -> Data? { nil }
+    func write(_ data: Data) -> Bool { false }
+    func clear() {}
 }

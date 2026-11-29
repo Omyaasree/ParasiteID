@@ -42,6 +42,16 @@ struct PaywallView: View {
                         .font(.headline)
                 }
 
+                // The credits are usable this session but will not survive a relaunch.
+                // Saying nothing would mean the user pays and quietly loses them.
+                if credits.persistenceFailed {
+                    Text("These scans couldn't be saved to this device, so they may not be "
+                         + "here next time you open the app. Please contact support.")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                }
+
                 if case .failed(let message) = payments.state {
                     Text(message)
                         .font(.footnote)
