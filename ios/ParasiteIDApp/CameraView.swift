@@ -29,6 +29,14 @@ struct CameraView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var camera = CameraService()
     @State private var errorMessage: String?
+    @State private var flipTurns = 0
+    /// Zoom at the moment a pinch began, so the pinch scales from there.
+    @State private var pinchStartZoom: CGFloat?
+    /// The photo just taken, waiting for the user to keep or retake it. Nothing is handed to the
+    /// scanner until they confirm, so a bad shot never costs a scan.
+    @State private var capturedData: Data?
+    /// The live warning (blurry, dark...) that was showing when the shutter was pressed.
+    @State private var capturedHint: CaptureHint?
 
     var body: some View {
         ZStack {
@@ -38,6 +46,11 @@ struct CameraView: View {
             case .running:
                 CameraPreview(session: camera.session)
                     .ignoresSafeArea()
+                    // Blur while the camera swaps, like the system Camera, so the brief
+                    // black frame isn't visible.
+                    .blur(radius: camera.isSwitching ? 24 : 0)
+                    .animation(.easeInOut(duration: 0.2), value: camera.isSwitching)
+                    .gesture(pinchToZoom)
                 shutterOverlay
             case .idle:
                 ProgressView().tint(.white)
@@ -56,18 +69,27 @@ struct CameraView: View {
             case .failed(let reason):
                 messageView(title: "Camera error", detail: reason, showSettings: false)
             }
-        }
-        .overlay(alignment: .topTrailing) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title)
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .black.opacity(0.5))
+
+            if let data = capturedData {
+                reviewScreen(data)
+                    .transition(.opacity)
             }
-            .padding()
-            .accessibilityLabel("Close camera")
+        }
+        .animation(.easeInOut(duration: 0.2), value: capturedData != nil)
+        .overlay(alignment: .topTrailing) {
+            // Hidden during review: Retake and Use photo are the only choices there.
+            if capturedData == nil {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title)
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .black.opacity(0.5))
+                }
+                .padding()
+                .accessibilityLabel("Close camera")
+            }
         }
         .task { await camera.start() }
         .onDisappear { camera.stop() }
@@ -84,26 +106,188 @@ struct CameraView: View {
     private var shutterOverlay: some View {
         VStack {
             Spacer()
-            Button {
-                Task {
-                    do {
-                        let data = try await camera.capturePhoto()
-                        onCapture(data)
-                        dismiss()
-                    } catch {
-                        errorMessage = error.localizedDescription
-                    }
+            hintBanner
+                .animation(.easeInOut(duration: 0.25), value: camera.hint)
+            if camera.maxZoom >= 2 { zoomBar.padding(.bottom, 16) }
+            HStack {
+                // Same-size placeholder on the left keeps the shutter centred.
+                Color.clear.frame(width: 56, height: 56)
+                Spacer()
+                shutterButton
+                Spacer()
+                flipButton
+            }
+            .padding(.horizontal, 32)
+            .padding(.bottom, 32)
+        }
+    }
+
+    // MARK: - Review
+
+    /// Shows the photo that was just taken. The photo is not scanned until "Use photo".
+    private func reviewScreen(_ data: Data) -> some View {
+        VStack(spacing: 16) {
+            Text("Check your photo")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .padding(.top, 16)
+
+            if let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, 16)
+                    .accessibilityLabel("The photo you just took")
+            } else {
+                Spacer()
+            }
+
+            if let hint = capturedHint {
+                Label(hint.message, systemImage: hint.symbol)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            } else {
+                Text("Is the area sharp, close up and well lit?")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    capturedData = nil
+                    capturedHint = nil
+                } label: {
+                    Text("Retake").frame(maxWidth: .infinity)
                 }
-            } label: {
-                ZStack {
-                    Circle().stroke(.white, lineWidth: 4).frame(width: 78, height: 78)
-                    Circle().fill(.white).frame(width: 64, height: 64)
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .accessibilityHint("Goes back to the camera")
+
+                Button {
+                    onCapture(data)
+                    dismiss()
+                } label: {
+                    Text("Use photo").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+            }
+            .controlSize(.large)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+    }
+
+    // MARK: - Zoom
+
+    private var pinchToZoom: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                let start = pinchStartZoom ?? camera.zoomFactor
+                pinchStartZoom = start
+                camera.setZoom(start * value.magnification)
+            }
+            .onEnded { _ in pinchStartZoom = nil }
+    }
+
+    private var zoomBar: some View {
+        let nearOne = abs(camera.zoomFactor - 1) < 0.15
+        let nearTwo = abs(camera.zoomFactor - 2) < 0.15
+
+        return HStack(spacing: 4) {
+            zoomButton("1×", selected: nearOne) { camera.setZoom(1, animated: true) }
+            // In-between zoom (mid-pinch): show the live value so it isn't a mystery.
+            if !nearOne && !nearTwo {
+                Text(String(format: "%.1f×", camera.zoomFactor))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .frame(minWidth: 40)
+            }
+            zoomButton("2×", selected: nearTwo) { camera.setZoom(2, animated: true) }
+        }
+        .padding(4)
+        .background(Capsule().fill(.black.opacity(0.45)))
+        .opacity(camera.isSwitching ? 0.4 : 1)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func zoomButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(selected ? Color.black : Color.white)
+                .frame(width: 40, height: 32)
+                .background(Circle().fill(selected ? Color.yellow : Color.clear))
+        }
+        .accessibilityLabel("\(title) zoom")
+    }
+
+    // MARK: - Live hint
+
+    @ViewBuilder
+    private var hintBanner: some View {
+        if let hint = camera.hint {
+            Label(hint.message, systemImage: hint.symbol)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(.black.opacity(0.6)))
+                .padding(.horizontal, 24)
+                .padding(.bottom, 12)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .accessibilityLabel(hint.message)
+        }
+    }
+
+    private var shutterButton: some View {
+        Button {
+            Task {
+                do {
+                    let data = try await camera.capturePhoto()
+                    capturedHint = camera.hint
+                    capturedData = data
+                } catch {
+                    errorMessage = error.localizedDescription
                 }
             }
-            .disabled(camera.isCapturing)
-            .opacity(camera.isCapturing ? 0.5 : 1)
-            .padding(.bottom, 32)
-            .accessibilityLabel("Take photo")
+        } label: {
+            ZStack {
+                Circle().stroke(.white, lineWidth: 4).frame(width: 78, height: 78)
+                Circle().fill(.white).frame(width: 64, height: 64)
+            }
+        }
+        .disabled(camera.isCapturing || camera.isSwitching)
+        .opacity(camera.isCapturing ? 0.5 : 1)
+        .accessibilityLabel("Take photo")
+    }
+
+    @ViewBuilder
+    private var flipButton: some View {
+        if camera.canFlip {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.35)) { flipTurns += 1 }
+                Task { await camera.flipCamera() }
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera")
+                    .font(.title2)
+                    .foregroundStyle(.white)
+                    .frame(width: 56, height: 56)
+                    .background(Circle().fill(.black.opacity(0.45)))
+                    .rotationEffect(.degrees(Double(flipTurns) * 180))
+            }
+            .disabled(camera.isCapturing || camera.isSwitching)
+            .accessibilityLabel(camera.position == .back ? "Switch to front camera"
+                                                          : "Switch to back camera")
+        } else {
+            Color.clear.frame(width: 56, height: 56)
         }
     }
 
