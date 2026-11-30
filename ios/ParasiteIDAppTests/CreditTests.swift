@@ -116,7 +116,8 @@ final class CreditTests: XCTestCase {
         let detector = CountingDetector()
         let viewModel = ScanViewModel(detector: detector, credits: store)
 
-        await viewModel.scan(imageData: photo)
+        viewModel.scan(imageData: photo)
+        await viewModel.waitForScan()
 
         XCTAssertTrue(viewModel.needsCredits)
         XCTAssertEqual(viewModel.message, ScanViewModel.outOfCreditsMessage)
@@ -129,7 +130,8 @@ final class CreditTests: XCTestCase {
         store.grant(3, transactionID: "t1")           // 1 free + 3 = 4
         let viewModel = ScanViewModel(detector: CountingDetector(), credits: store)
 
-        await viewModel.scan(imageData: photo)
+        viewModel.scan(imageData: photo)
+        await viewModel.waitForScan()
 
         XCTAssertNotNil(viewModel.result)
         XCTAssertEqual(store.balance, 3)
@@ -140,7 +142,8 @@ final class CreditTests: XCTestCase {
         let store = CreditStore(storage: InMemoryLedgerStorage())
         let viewModel = ScanViewModel(detector: FailingDetector(), credits: store)
 
-        await viewModel.scan(imageData: photo)
+        viewModel.scan(imageData: photo)
+        await viewModel.waitForScan()
 
         XCTAssertNil(viewModel.result)
         XCTAssertEqual(store.balance, CreditStore.freeScans)
@@ -148,7 +151,8 @@ final class CreditTests: XCTestCase {
 
     func testViewModelWithoutAStoreIsNeverGated() async {
         let viewModel = ScanViewModel(detector: CountingDetector())
-        await viewModel.scan(imageData: photo)
+        viewModel.scan(imageData: photo)
+        await viewModel.waitForScan()
         XCTAssertNotNil(viewModel.result)
         XCTAssertFalse(viewModel.needsCredits)
     }
@@ -166,11 +170,21 @@ final class CreditTests: XCTestCase {
 
 // MARK: - Test doubles
 
-private final class CountingDetector: ImageDetector {
-    private(set) var calls = 0
+/// Counts calls so a refused scan can be shown never to reach the model.
+///
+/// The score is routed through `CoreMLImageDetector.result(forScore:imageData:)` so these
+/// tests exercise the same decision band and copy the device does, rather than a hand-built
+/// `DetectionResult` that could drift from it.
+private final class CountingDetector: ImageDetector, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls = 0
+
+    /// Safe to read from the test's actor: `detect` runs off it.
+    var calls: Int { lock.withLock { _calls } }
+
     func detect(imageData: Data) async throws -> DetectionResult {
-        calls += 1
-        return DetectionResult(label: "Test", confidence: 0.9, summary: "Test result")
+        lock.withLock { _calls += 1 }
+        return CoreMLImageDetector.result(forScore: 0.9, imageData: imageData)
     }
 }
 
