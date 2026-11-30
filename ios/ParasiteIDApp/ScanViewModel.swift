@@ -49,14 +49,33 @@ final class ScanViewModel: ObservableObject {
 
     private static let log = Logger(subsystem: "ParasiteID", category: "scan")
 
+    static let outOfCreditsMessage = "You're out of scans. Get more to keep going."
+
+    /// Raised when a scan was refused for want of credits. `ContentView` shows the paywall and
+    /// clears it.
+    @Published var needsCredits = false
+
     private let detector: any ImageDetector
+    /// Nil in previews and tests that are not about billing. Then scanning is never gated.
+    private let credits: CreditStore?
     private var scanTask: Task<Void, Never>?
 
-    init(detector: (any ImageDetector)? = nil) {
+    init(detector: (any ImageDetector)? = nil, credits: CreditStore? = nil) {
         self.detector = detector ?? CoreMLImageDetector()
+        self.credits = credits
     }
 
     deinit { scanTask?.cancel() }
+
+    /// Refuses the scan when there are no credits. Checked before any work starts, so an
+    /// out-of-credits tap costs nothing. The UI disables the buttons too; this is the backstop.
+    private func outOfCredits() -> Bool {
+        credits?.refresh()
+        guard let credits, !credits.canScan else { return false }
+        needsCredits = true
+        message = Self.outOfCreditsMessage
+        return true
+    }
 
     // MARK: - Starting a scan
 
@@ -77,6 +96,7 @@ final class ScanViewModel: ObservableObject {
     /// previous result on screen — and the capture buttons enabled — for one turn after the
     /// tap.
     private func beginScan(loading load: @escaping @Sendable () async throws -> Data?) {
+        guard !outOfCredits() else { return }
         scanTask?.cancel()
 
         isScanning = true
@@ -104,6 +124,10 @@ final class ScanViewModel: ObservableObject {
             let detection = try await detector.detect(imageData: imageData)
             try Task.checkCancellation()
 
+            // A credit is spent only once a result exists. A photo that failed to load or
+            // decode never reaches this line, so it costs nothing - and the cancellation
+            // check above means a superseded scan is not charged either.
+            credits?.consume()
             result = detection
             message = detection.label
             isScanning = false
