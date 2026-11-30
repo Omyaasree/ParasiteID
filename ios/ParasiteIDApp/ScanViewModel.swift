@@ -25,13 +25,33 @@ final class ScanViewModel: ObservableObject {
     @Published private(set) var isScanning = false
     @Published var message = "Take or choose a close-up photo to begin."
 
-    private let detector: any ImageDetector
+    static let outOfCreditsMessage = "You're out of scans. Get more to keep going."
 
-    init(detector: (any ImageDetector)? = nil) {
+    /// Raised when a scan was refused for want of credits. `ContentView` shows the paywall and
+    /// clears it.
+    @Published var needsCredits = false
+
+    private let detector: any ImageDetector
+    /// Nil in previews and tests that are not about billing. Then scanning is never gated.
+    private let credits: CreditStore?
+
+    init(detector: (any ImageDetector)? = nil, credits: CreditStore? = nil) {
         self.detector = detector ?? MockImageDetector()
+        self.credits = credits
+    }
+
+    /// Refuses the scan when there are no credits. Checked before any work starts, so an
+    /// out-of-credits tap costs nothing. The UI disables the buttons too; this is the backstop.
+    private func outOfCredits() -> Bool {
+        credits?.refresh()
+        guard let credits, !credits.canScan else { return false }
+        needsCredits = true
+        message = Self.outOfCreditsMessage
+        return true
     }
 
     func scan(photo: PhotosPickerItem) async {
+        guard !outOfCredits() else { return }
         isScanning = true
         result = nil
         selectedImageData = nil
@@ -51,6 +71,7 @@ final class ScanViewModel: ObservableObject {
 
     /// Entry point for photos taken with the in-app camera.
     func scan(imageData: Data) async {
+        guard !outOfCredits() else { return }
         isScanning = true
         result = nil
         selectedImageData = nil
@@ -61,6 +82,9 @@ final class ScanViewModel: ObservableObject {
         selectedImageData = imageData
         do {
             let detection = try await detector.detect(imageData: imageData)
+            // A credit is spent only once a result exists. A photo that failed to load or
+            // decode never reaches this line, so it costs nothing.
+            credits?.consume()
             result = detection
             message = detection.summary
         } catch {
