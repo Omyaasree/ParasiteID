@@ -29,8 +29,10 @@ final class CameraService: NSObject, ObservableObject {
     /// A live "too dark / too bright / blurry" warning, or nil when the frame looks fine.
     @Published private(set) var hint: CaptureHint?
 
-    /// Past this, digital zoom is mush and not worth offering.
-    static let zoomCeiling: CGFloat = 10
+    /// The wide camera has no optical zoom, so every step is a digital crop, and the classifier
+    /// has never been evaluated on digitally zoomed photos. Capped low on purpose. Raise it
+    /// only after measuring what the model does on zoomed input.
+    static let zoomCeiling: CGFloat = 2
 
     /// Used by the preview layer. Safe to share; configured only on `sessionQueue`.
     nonisolated let session = AVCaptureSession()
@@ -75,7 +77,23 @@ final class CameraService: NSObject, ObservableObject {
             if session.isRunning { session.stopRunning() }
         }
         if state == .running { state = .idle }
-        hint = nil
+        clearHint()
+    }
+
+    /// Stops the camera while the review screen is up, without leaving the `.running` state, so
+    /// the screen behind it stays put. Saves battery and stops the frame analysis. Pair with
+    /// `resumeSession()`.
+    func pauseSession() {
+        clearHint()
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
+    }
+
+    func resumeSession() {
+        sessionQueue.async { [session] in
+            if !session.isRunning { session.startRunning() }
+        }
     }
 
     private func configureAndRun() async -> State {
@@ -92,6 +110,15 @@ final class CameraService: NSObject, ObservableObject {
                 continuation.resume(returning: .running)
             }
         }
+    }
+
+    /// `AVCaptureDevice.default` returns a shared instance, so zoom set earlier on this camera
+    /// survives a flip away and back. Reset it on the device itself, not just in the UI.
+    private nonisolated static func resetZoom(on device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.cancelVideoZoomRamp()
+        device.videoZoomFactor = 1
+        device.unlockForConfiguration()
     }
 
     private nonisolated static func device(for position: AVCaptureDevice.Position) -> AVCaptureDevice? {
@@ -127,12 +154,16 @@ final class CameraService: NSObject, ObservableObject {
         }
 
         activeDevice = device
+        Self.resetZoom(on: device)
 
         guard session.canAddOutput(photoOutput) else { return .failed("Couldn't set up photo capture.") }
         session.addOutput(photoOutput)
-        // `.balanced` is noticeably faster than `.quality` and the detector shrinks every photo
-        // to 1024 px or less anyway, so the extra processing buys nothing.
-        photoOutput.maxPhotoQualityPrioritization = .balanced
+        // Deliberately `.quality`. On recent iPhones it enables the pipeline that preserves fine
+        // texture, and fine texture (eggs on hair shafts) is what the model reads. Do not
+        // lower this for speed unless the comb holdout has been run through both settings and
+        // the verdicts shown not to move: the model was validated on the dataset, not on
+        // `.balanced` captures.
+        photoOutput.maxPhotoQualityPrioritization = .quality
 
         // Live frames for the blur/brightness hints. Optional: if it can't be added the camera
         // still works, there are just no hints.
@@ -239,6 +270,7 @@ final class CameraService: NSObject, ObservableObject {
         }
         session.addInput(newInput)
         activeDevice = device
+        Self.resetZoom(on: device)
         Self.applyFocus(to: device)
         return true
     }
@@ -256,7 +288,7 @@ final class CameraService: NSObject, ObservableObject {
         return try await withCheckedThrowingContinuation { continuation in
             captureContinuation = continuation
             let settings = AVCapturePhotoSettings()
-            settings.photoQualityPrioritization = .balanced
+            settings.photoQualityPrioritization = .quality
             sessionQueue.async { [photoOutput] in
                 photoOutput.capturePhoto(with: settings, delegate: self)
             }

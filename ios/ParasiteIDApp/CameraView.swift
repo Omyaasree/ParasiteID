@@ -35,6 +35,12 @@ struct CameraView: View {
     /// The photo just taken, waiting for the user to keep or retake it. Nothing is handed to the
     /// scanner until they confirm, so a bad shot never costs a scan.
     @State private var capturedData: Data?
+    /// Decoded once when the photo is taken. Building a `UIImage` from the full-resolution data
+    /// inside the view body re-decoded it on every re-render.
+    @State private var capturedImage: UIImage?
+    /// Identifies the photo under review, so a slow quality check for a photo that has since been
+    /// retaken can't overwrite the new one.
+    @State private var captureID: UUID?
     /// The live warning (blurry, dark...) that was showing when the shutter was pressed.
     @State private var capturedHint: CaptureHint?
 
@@ -52,6 +58,9 @@ struct CameraView: View {
                     .animation(.easeInOut(duration: 0.2), value: camera.isSwitching)
                     .gesture(pinchToZoom)
                 shutterOverlay
+                    // The review screen is a sibling in this stack, so it hides the shutter
+                    // visually but not from VoiceOver. Take it out of the accessibility tree.
+                    .accessibilityHidden(capturedData != nil)
             case .idle:
                 ProgressView().tint(.white)
             case .denied:
@@ -132,7 +141,7 @@ struct CameraView: View {
                 .foregroundStyle(.white)
                 .padding(.top, 16)
 
-            if let image = UIImage(data: data) {
+            if let image = capturedImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
@@ -157,8 +166,7 @@ struct CameraView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    capturedData = nil
-                    capturedHint = nil
+                    retake()
                 } label: {
                     Text("Retake").frame(maxWidth: .infinity)
                 }
@@ -181,6 +189,35 @@ struct CameraView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
+        // Keeps VoiceOver on this screen: "Take photo" and the flip button are not reachable.
+        .accessibilityAddTraits(.isModal)
+    }
+
+    /// Opens the review screen for a fresh photo and pauses the camera behind it.
+    private func showReview(for data: Data) {
+        let id = UUID()
+        captureID = id
+        capturedImage = UIImage(data: data)
+        capturedData = data
+        capturedHint = nil
+        camera.pauseSession()
+
+        // Measure the photo itself, off the main thread. Until it finishes the screen shows
+        // the neutral prompt rather than a stale reading from the preview.
+        Task {
+            let hint = await Task.detached(priority: .userInitiated) {
+                FrameAnalyzer.analyze(imageData: data).flatMap { FrameAnalyzer.hint(for: $0) }
+            }.value
+            if captureID == id { capturedHint = hint }
+        }
+    }
+
+    private func retake() {
+        captureID = nil
+        capturedData = nil
+        capturedImage = nil
+        capturedHint = nil
+        camera.resumeSession()
     }
 
     // MARK: - Zoom
@@ -251,8 +288,7 @@ struct CameraView: View {
             Task {
                 do {
                     let data = try await camera.capturePhoto()
-                    capturedHint = camera.hint
-                    capturedData = data
+                    showReview(for: data)
                 } catch {
                     errorMessage = error.localizedDescription
                 }
